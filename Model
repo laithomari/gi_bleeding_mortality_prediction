@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""
+Ensemble (clustered Random Forest) vs. Clinical Scores (AIMS65, GBS)
+
+- Loads a tabular dataset for GIB risk modeling.
+- Preprocesses features (drop IDs/leakage columns, map gender, remove >50% missing, mean impute).
+- Trains L cluster-specific Random Forest models by clustering the majority class and
+  combining each cluster with all minority samples (cluster-based ensembling).
+- Generates out-of-fold probabilities on a held-out test split, selects the optimal threshold
+  via Youden’s J, and reports cross-validated metrics with 95% CIs plus confusion matrices.
+- Computes cross-validated AIMS65 and GBS performance (with chosen thresholds) on the same split.
+
+Usage
+-----
+python model.py --csv /path/to/your_data.csv --random_state 42 --clusters 24
+"""
+
+from __future__ import annotations
+
+import argparse
+import warnings
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Tuple
+
+import numpy as np
+import pandas as pd
+from scipy.stats import randint, sem, t
+from sklearn.cluster import KMeans
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.model_selection import (
+    RandomizedSearchCV,
+    StratifiedKFold,
+    train_test_split,
+)
+
+warnings.filterwarnings("ignore")
+
+
+# ---------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------
+def mean_ci(values: Iterable[float], alpha: float = 0.95) -> Tuple[float, Tuple[float, float]]:
+    """Mean and (approximate) 95% CI using normal approximation."""
+    arr = np.asarray(list(values), dtype=float)
+    mean_val = float(np.mean(arr))
+    std_val = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+    n = max(arr.size, 1)
+    z = 1.96  # ~95% CI
+    margin = z * (std_val / np.sqrt(n))
+    return mean_val, (mean_val - margin, mean_val + margin)
+
+
+def youden_optimal_threshold(y_true: np.ndarray, y_proba: np.ndarray) -> float:
+    """Select the probability threshold maximizing Youden’s J statistic."""
+    fpr, tpr, thresholds = roc_curve(y_true, y_proba)
+    specificity = 1 - fpr
+    youden = tpr + specificity - 1
+    idx = int(np.argmax(youden))
+    return float(thresholds[idx])
+
+
+@dataclass
+class CVResults:
+    auc: Tuple[float, Tuple[float, float]]
+    acc: Tuple[float, Tuple[float, float]]
+    prec: Tuple[float, Tuple[float, float]]
+    rec: Tuple[float, Tuple[float, float]]
+    spec: Tuple[float, Tuple[float, float]]
+    npv: Tuple[float, Tuple[float, float]]
+
+
+def compute_fold_metrics(y_true: np.ndarray, y_pred: np.ndarray, y_proba: np.ndarray) -> Dict[str, float]:
+    """Compute core classification metrics for a single fold."""
+    auc = roc_auc_score(y_true, y_proba)
+    acc = accuracy_score(y_true, y_pred)
+    prec = precision_score(y_true, y_pred, zero_division=0)
+    rec = recall_score(y_true, y_pred, zero_division=0)
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+    spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    npv = tn / (tn + fn) if (tn + fn) > 0 else 0.0
+    return dict(auc=auc, acc=acc, prec=prec, rec=rec, spec=spec, npv=npv)
+
+
+def aggregate_metrics_with_ci(metrics_per_fold: List[Dict[str, float]]) -> CVResults:
+    """Aggregate per-fold metrics into (mean, 95% CI) tuples."""
+    keys = ["auc", "acc", "prec", "rec", "spec", "npv"]
+    agg: Dict[str, Tuple[float, Tuple[float, float]]] = {}
+    for k in keys:
+        vals = [m[k] for m in metrics_per_fold]
+        agg[k] = mean_ci(vals)
+
+    return CVResults(
+        auc=agg["auc"],
+        acc=agg["acc"],
+        prec=agg["prec"],
+        rec=agg["rec"],
+        spec=agg["spec"],
+        npv=agg["npv"],
+    )
+
+
+# ---------------------------------------------------------------------
+# Clinical Scores
+# ---------------------------------------------------------------------
+def calculate_aims65(df: pd.DataFrame) -> np.ndarray:
+    """AIMS65 score components: age≥65, albumin<3, INR>1.5, SBP≤90, altered mental status."""
+    return (
+        (df["age"] >= 65).astype(int)
+        + (df["albumin"] < 3).astype(int)
+        + (df["inr"] > 1.5).astype(int)
+        + (df["sbp"] <= 90).astype(int)
+        + (df["ams"] == 1).astype(int)
+    ).to_numpy()
+
+
+def calculate_gbs(df: pd.DataFrame) -> np.ndarray:
+    """Glasgow-Blatchford Score implementation based on standard bins."""
+    bun_score = (
+        (df["bun"] < 18.2).astype(int) * 0
+        + ((df["bun"] >= 18.2) & (df["bun"] <= 22.3)).astype(int) * 2
+        + ((df["bun"] > 22.3) & (df["bun"] <= 28)).astype(int) * 3
+        + ((df["bun"] > 28) & (df["bun"] <= 70)).astype(int) * 4
+        + (df["bun"] > 70).astype(int) * 6
+    )
+
+    hb_male = (
+        (df["hemoglobin"] > 13).astype(int) * 0
+        + ((df["hemoglobin"] >= 12) & (df["hemoglobin"] <= 13)).astype(int) * 1
+        + ((df["hemoglobin"] >= 10) & (df["hemoglobin"] < 12)).astype(int) * 3
+        + (df["hemoglobin"] < 10).astype(int) * 6
+    )
+    hb_female = (
+        (df["hemoglobin"] > 12).astype(int) * 0
+        + ((df["hemoglobin"] >= 10) & (df["hemoglobin"] <= 12)).astype(int) * 1
+        + (df["hemoglobin"] < 10).astype(int) * 6
+    )
+    hb_score = (df["gender"] == 1).astype(int) * hb_male + (df["gender"] == 0).astype(int) * hb_female
+
+    sbp_score = (
+        (df["sbp"] >= 110).astype(int) * 0
+        + ((df["sbp"] >= 100) & (df["sbp"] < 110)).astype(int) * 1
+        + ((df["sbp"] >= 90) & (df["sbp"] < 100)).astype(int) * 2
+        + (df["sbp"] < 90).astype(int) * 3
+    )
+
+    other_score = (
+        (df["heartrate"] >= 100).astype(int) * 1
+        + (df["melena"] == 1).astype(int) * 1
+        + (df["ams"] == 1).astype(int) * 2
+        + (df["liver_disease"] == 1).astype(int) * 2
+        + (df["chf"] == 1).astype(int) * 2
+    )
+
+    return (bun_score + hb_score + sbp_score + other_score).to_numpy()
+
+
+def cross_validate_score(
+    X: pd.DataFrame,
+    y: pd.Series,
+    score_func: Callable[[pd.DataFrame], np.ndarray],
+    threshold: int,
+    n_splits: int = 5,
+    random_state: int = 42,
+) -> Dict[str, Tuple[float, float, float]]:
+    """Cross-validate a clinical score with fixed threshold; return mean and 95% CI."""
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    metrics: Dict[str, List[float]] = {"sensitivity": [], "specificity": [], "ppv": [], "npv": [], "auc": []}
+
+    for train_idx, test_idx in skf.split(X, y):
+        X_test = X.iloc[test_idx]
+        y_test = y.iloc[test_idx].to_numpy()
+
+        scores = score_func(X_test)
+        y_pred = (scores >= threshold).astype(int)
+
+        tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
+        sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+        ppv = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        npv = tn / (tn + fn) if (tn + fn) > 0 else 0.0
+        auc = roc_auc_score(y_test, scores)
+
+        metrics["sensitivity"].append(sensitivity)
+        metrics["specificity"].append(specificity)
+        metrics["ppv"].append(ppv)
+        metrics["npv"].append(npv)
+        metrics["auc"].append(auc)
+
+    # Student-t CI for small k (n_splits)
+    ci: Dict[str, Tuple[float, float, float]] = {}
+    dof = n_splits - 1
+    tcrit = float(t.ppf((1 + 0.95) / 2, dof))
+    for k, vals in metrics.items():
+        vals_arr = np.asarray(vals, dtype=float)
+        mean = float(np.mean(vals_arr))
+        h = float(sem(vals_arr)) * tcrit if len(vals_arr) > 1 else 0.0
+        ci[k] = (mean, mean - h, mean + h)
+
+    return ci
+
+
+# ---------------------------------------------------------------------
+# Modeling pipeline
+# ---------------------------------------------------------------------
+def build_cluster_models(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    n_clusters: int = 24,
+    random_state: int = 42,
+) -> List[RandomForestClassifier]:
+    """Train L cluster-specific Random Forests on (clustered majority + all minority)."""
+    majority_class, minority_class = 0, 1
+    X_major = X_train[y_train == majority_class]
+    y_major = y_train[y_train == majority_class]
+    X_minor = X_train[y_train == minority_class]
+    y_minor = y_train[y_train == minority_class]
+
+    kmeans = KMeans(n_clusters=n_clusters, random_state=random_state, n_init="auto")
+    kmeans.fit(X_major)
+    clusters = kmeans.predict(X_major)
+
+    param_distributions = {
+        "n_estimators": [100, 200, 300, 400],
+        "max_depth": [None, 5, 7, 10],
+        "min_samples_split": randint(2, 11),
+        "min_samples_leaf": randint(1, 10),
+        "bootstrap": [True, False],
+        "class_weight": [None, "balanced", "balanced_subsample"],
+    }
+
+    models: List[RandomForestClassifier] = []
+    for cluster_id in range(n_clusters):
+        X_c = X_major[clusters == cluster_id]
+        y_c = y_major[clusters == cluster_id]
+        X_cluster = np.vstack((X_c, X_minor))
+        y_cluster = np.concatenate((y_c, y_minor), axis=0)
+
+        rf = RandomForestClassifier(random_state=random_state, n_jobs=-1)
+        search = RandomizedSearchCV(
+            estimator=rf,
+            param_distributions=param_distributions,
+            n_iter=20,
+            scoring="roc_auc",
+            cv=3,
+            verbose=0,
+            random_state=random_state,
+            n_jobs=-1,
+        )
+        search.fit(X_cluster, y_cluster)
+        models.append(search.best_estimator_)
+        print(f"[Cluster {cluster_id:02d}] Best params: {search.best_params_}")
+
+    return models
+
+
+def ensemble_predict_proba(models: List[RandomForestClassifier], X: pd.DataFrame) -> np.ndarray:
+    """Average predicted probabilities from all cluster models."""
+    probas = np.column_stack([m.predict_proba(X)[:, 1] for m in models])
+    return np.mean(probas, axis=1)
+
+
+# ---------------------------------------------------------------------
+# Data prep
+# ---------------------------------------------------------------------
+DEFAULT_DROP_COLS_ID = [
+    "subject_id",
+    "stay_id",
+    "hadm_id",
+    "intime",
+    "outtime",
+    "race",
+    "dod",
+    "chiefcomplaint",
+]
+
+DEFAULT_DROP_AFTER_SPLIT = [
+    # domain/leakage or low-utility signals to exclude (adjust as needed)
+    "alp",
+    "ast",
+    "alt",
+    "tbili",
+    "o2sat",
+    "resprate",
+    "glucose",
+    "ptt",
+    "temperature",
+    "gender",
+    "acute_mi",
+    "chf",
+    "hematocrit",
+    "dbp",
+    "sodium",
+    "potassium",
+    "ams",
+    "metastatic_malignancy",
+    "pt",
+    "chloride",
+    "anion_gap",
+]
+
+
+def preprocess(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Minimal preprocessing: drop IDs, map gender, drop >50% missing, mean-impute."""
+    df = df.copy()
+
+    # Map gender (M->1, F->0) if present
+    if "gender" in df.columns and df["gender"].dtype.kind in {"O", "U"}:
+        df["gender"] = df["gender"].map({"M": 1, "F": 0})
+
+    # Drop obvious IDs/leakage columns if present
+    df = df.drop(columns=[c for c in DEFAULT_DROP_COLS_ID if c in df.columns], errors="ignore")
+
+    # Remove columns with >50% missing
+    missing_pct = df.isnull().mean() * 100.0
+    to_drop = missing_pct[missing_pct > 50].index.tolist()
+    df = df.drop(columns=to_drop, errors="ignore")
+
+    # Keep copies for score calculations before imputation tweaks
+    aims_df = df.copy()
+    gbs_df = df.copy()
+
+    # Mean imputation
+    for d in (df, aims_df, gbs_df):
+        for col in d.columns:
+            if d[col].isnull().any():
+                d[col] = d[col].fillna(d[col].mean())
+
+    return df, aims_df, gbs_df
+
+
+# ---------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Clustered RF Ensemble vs AIMS65/GBS benchmarking.")
+    parser.add_argument("--csv", required=True, help="Path to input CSV with a 'target' column.")
+    parser.add_argument("--test_size", type=float, default=0.20, help="Test split size (default: 0.20).")
+    parser.add_argument("--random_state", type=int, default=42, help="Random seed (default: 42).")
+    parser.add_argument("--clusters", type=int, default=24, help="Number of KMeans clusters for majority class.")
+    args = parser.parse_args()
+
+    # Load data
+    df_raw = pd.read_csv(args.csv)
+
+    # Basic checks
+    if "target" not in df_raw.columns:
+        raise ValueError("Input CSV must include a 'target' column (binary labels 0/1).")
+
+    # Preprocess
+    df, aims_df, gbs_df = preprocess(df_raw)
+
+    # Train/test split
+    X, y = df.drop(columns=["target"]), df["target"].astype(int)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=args.test_size, stratify=y, random_state=args.random_state
+    )
+
+    # Optionally drop certain columns after the split (to avoid target leakage, etc.)
+    X_train = X_train.drop(columns=[c for c in DEFAULT_DROP_AFTER_SPLIT if c in X_train.columns], errors="ignore")
+    X_test = X_test.drop(columns=[c for c in DEFAULT_DROP_AFTER_SPLIT if c in X_test.columns], errors="ignore")
+
+    # Train cluster models
+    models = build_cluster_models(X_train, y_train, n_clusters=args.clusters, random_state=args.random_state)
+
+    # Cross-validated predictions on the (held-out) test set folds
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=args.random_state)
+
+    # Collect per-fold arrays; compute threshold on the concatenated probability vector (Youden)
+    fold_true: List[np.ndarray] = []
+    fold_proba: List[np.ndarray] = []
+
+    for _, test_idx in skf.split(X_test, y_test):
+        X_fold = X_test.iloc[test_idx]
+        y_fold = y_test.iloc[test_idx].to_numpy()
+        proba_fold = ensemble_predict_proba(models, X_fold)
+
+        fold_true.append(y_fold)
+        fold_proba.append(proba_fold)
+
+    y_test_all = np.concatenate(fold_true)
+    y_proba_all = np.concatenate(fold_proba)
+
+    optimal_threshold = youden_optimal_threshold(y_test_all, y_proba_all)
+    print(f"\nOptimal threshold by Youden’s J: {optimal_threshold:.3f}")
+
+    # With the chosen threshold, compute per-fold metrics consistently
+    metrics_per_fold: List[Dict[str, float]] = []
+    y_pred_all_list: List[np.ndarray] = []
+    for y_fold, proba_fold in zip(fold_true, fold_proba):
+        y_pred_fold = (proba_fold >= optimal_threshold).astype(int)
+        metrics_per_fold.append(compute_fold_metrics(y_fold, y_pred_fold, proba_fold))
+        y_pred_all_list.append(y_pred_fold)
+
+    # Aggregate metrics and print
+    cv_res = aggregate_metrics_with_ci(metrics_per_fold)
+    print("\n=== 5-Fold CV Metrics (Mean ± 95% CI) ===")
+    print(f"AUC:         {cv_res.auc[0]:.4f}  ({cv_res.auc[1][0]:.4f}-{cv_res.auc[1][1]:.4f})")
+    print(f"Accuracy:    {cv_res.acc[0]:.4f}  ({cv_res.acc[1][0]:.4f}-{cv_res.acc[1][1]:.4f})")
+    print(f"Precision:   {cv_res.prec[0]:.4f} ({cv_res.prec[1][0]:.4f}-{cv_res.prec[1][1]:.4f})")
+    print(f"Recall:      {cv_res.rec[0]:.4f}  ({cv_res.rec[1][0]:.4f}-{cv_res.rec[1][1]:.4f})")
+    print(f"Specificity: {cv_res.spec[0]:.4f} ({cv_res.spec[1][0]:.4f}-{cv_res.spec[1][1]:.4f})")
+    print(f"NPV:         {cv_res.npv[0]:.4f}  ({cv_res.npv[1][0]:.4f}-{cv_res.npv[1][1]:.4f})")
+
+    # Aggregated confusion matrix & report using concatenated predictions
+    y_pred_all = np.concatenate(y_pred_all_list)
+    cm = confusion_matrix(y_test_all, y_pred_all)
+    cm_df = pd.DataFrame(cm, index=["Actual Negative", "Actual Positive"], columns=["Predicted Negative", "Predicted Positive"])
+    print("\n=== Aggregated Confusion Matrix ===")
+    print(cm_df)
+    print("\n=== Aggregated Classification Report ===")
+    print(classification_report(y_test_all, y_pred_all))
+
+    # -----------------------------------------------------------------
+    # Clinical score benchmarking on the same split (AIMS65, GBS)
+    # -----------------------------------------------------------------
+    X_aims, y_aims = aims_df.drop(columns=["target"]), aims_df["target"].astype(int)
+    _, X_test_aims, _, y_test_aims = train_test_split(
+        X_aims, y_aims, test_size=args.test_size, stratify=y_aims, random_state=args.random_state
+    )
+
+    X_gbs, y_gbs = gbs_df.drop(columns=["target"]), gbs_df["target"].astype(int)
+    _, X_test_gbs, _, y_test_gbs = train_test_split(
+        X_gbs, y_gbs, test_size=args.test_size, stratify=y_gbs, random_state=args.random_state
+    )
+
+    aims_ci = cross_validate_score(X_test_aims, y_test_aims, score_func=calculate_aims65, threshold=2)
+    print("\n=== AIMS65 Cross-Validated Performance on Internal Validation Set (≥ 2 points) ===")
+    for k, (mean, lo, hi) in aims_ci.items():
+        print(f"{k.capitalize()}: Mean={mean:.4f}, 95% CI=({lo:.4f}, {hi:.4f})")
+
+    gbs_ci = cross_validate_score(X_test_gbs, y_test_gbs, score_func=calculate_gbs, threshold=6)
+    print("\n=== GBS Cross-Validated Performance on Internal Validation Set (≥ 6 points) ===")
+    for k, (mean, lo, hi) in gbs_ci.items():
+        print(f"{k.capitalize()}: Mean={mean:.4f}, 95% CI=({lo:.4f}, {hi:.4f})")
+
+
+if __name__ == "__main__":
+    main()
